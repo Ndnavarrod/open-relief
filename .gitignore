@@ -1,0 +1,24 @@
+# Secrets / configuración local
+.env
+credentials.json
+token.json
+
+# Base de datos local
+relief.db
+*.db
+
+# Outputs
+output/
+resultado_llm.json
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
