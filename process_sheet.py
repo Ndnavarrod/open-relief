@@ -3,6 +3,7 @@ import re
 import json
 import time
 import sqlite3
+import hashlib
 import requests
 
 from dotenv import load_dotenv
@@ -14,14 +15,8 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-
-SHEET_API_URL = os.getenv(
-    "SHEET_API_URL"
-)
-
-API_TOKEN = os.getenv(
-    "OPEN_RELIEF_API_TOKEN"
-)
+SHEET_API_URL = os.getenv("SHEET_API_URL")
+API_TOKEN = os.getenv("OPEN_RELIEF_API_TOKEN")
 
 OLLAMA_URL = os.getenv(
     "OLLAMA_URL",
@@ -52,10 +47,7 @@ MAX_TEST_MESSAGES = int(
 
 def connect_db():
 
-    conn = sqlite3.connect(
-        DB_PATH
-    )
-
+    conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
 
     return conn
@@ -68,25 +60,17 @@ def init_db():
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS processed_messages (
-
                 message_id TEXT PRIMARY KEY,
-
                 classification TEXT,
-
                 result_json TEXT,
-
                 publish_status TEXT,
-
-                processed_at TEXT
-                    DEFAULT CURRENT_TIMESTAMP
+                processed_at TEXT DEFAULT CURRENT_TIMESTAMP
             )
             """
         )
 
 
-def already_processed(
-    message_id,
-):
+def already_processed(message_id):
 
     with connect_db() as conn:
 
@@ -96,9 +80,7 @@ def already_processed(
             FROM processed_messages
             WHERE message_id = ?
             """,
-            (
-                message_id,
-            ),
+            (message_id,),
         ).fetchone()
 
         return row is not None
@@ -108,20 +90,21 @@ def save_result(
     message_id,
     classification,
     result,
-    publish_status="LOCAL",
+    publish_status,
 ):
 
     with connect_db() as conn:
 
         conn.execute(
             """
-            INSERT INTO processed_messages (
+            INSERT OR REPLACE INTO processed_messages (
                 message_id,
                 classification,
                 result_json,
-                publish_status
+                publish_status,
+                processed_at
             )
-            VALUES (?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
             """,
             (
                 message_id,
@@ -136,23 +119,20 @@ def save_result(
 
 
 # ============================================================
-# API GET - LEER INBOX
+# API - GET INBOX
 # ============================================================
 
 def get_messages():
 
     if not SHEET_API_URL:
-
         raise RuntimeError(
             "Falta SHEET_API_URL en .env"
         )
 
     if not API_TOKEN:
-
         raise RuntimeError(
             "Falta OPEN_RELIEF_API_TOKEN en .env"
         )
-
 
     response = requests.get(
         SHEET_API_URL,
@@ -162,168 +142,27 @@ def get_messages():
         timeout=30,
     )
 
-
     response.raise_for_status()
-
 
     data = response.json()
 
+    if isinstance(data, dict):
 
-    if isinstance(
-        data,
-        dict
-    ):
-
-        if data.get(
-            "ok"
-        ) is False:
-
+        if data.get("ok") is False:
             raise RuntimeError(
                 f"Error API: {data}"
             )
 
-
-    return data
-
-
-# ============================================================
-# API POST - CONSOLIDADO
-# ============================================================
-
-def publish_to_consolidated(
-    message,
-    result,
-):
-
-    payload = {
-
-        "tipo":
-            result.get(
-                "tipo"
-            ),
-
-        "message_id":
-            message.get(
-                "message_id"
-            ),
-
-        "fecha_recepcion":
-            message.get(
-                "fecha"
-            ),
-
-        "quien_registra":
-            result.get(
-                "contacto_nombre"
-            )
-            or message.get(
-                "remitente"
-            )
-            or "",
-
-        "departamento":
-            result.get(
-                "departamento"
-            ),
-
-        "municipio":
-            result.get(
-                "municipio"
-            ),
-
-        "direccion":
-            result.get(
-                "direccion"
-            ),
-
-        "organizacion":
-            result.get(
-                "organizacion"
-            ),
-
-        "contacto_nombre":
-            result.get(
-                "contacto_nombre"
-            ),
-
-        "contacto_email":
-            result.get(
-                "contacto_email"
-            ),
-
-        "contacto_telefono":
-            result.get(
-                "contacto_telefono"
-            ),
-
-        "recurso":
-            result.get(
-                "recurso"
-            ),
-
-        "descripcion":
-            result.get(
-                "descripcion"
-            ),
-
-        "urgencia":
-            result.get(
-                "urgencia"
-            ),
-
-        "disponibilidad":
-            result.get(
-                "disponibilidad"
-            ),
-
-        "disponibilidad_geografica":
-            result.get(
-                "ubicacion"
-            ),
-
-        "condiciones_entrega":
-            result.get(
-                "condiciones_entrega"
-            ),
-
-        "observaciones":
-            (
-                "Registro generado automáticamente "
-                "por Open Relief a partir de correo."
-            ),
-    }
-
-
-    response = requests.post(
-        SHEET_API_URL,
-        params={
-            "token": API_TOKEN
-        },
-        json=payload,
-        timeout=30,
-    )
-
-
-    response.raise_for_status()
-
-
-    data = response.json()
-
-
-    if data.get(
-        "ok"
-    ) is not True:
-
+    if not isinstance(data, list):
         raise RuntimeError(
-            f"Error publicando consolidado: {data}"
+            "La API de Inbox no devolvió una lista."
         )
 
-
     return data
 
 
 # ============================================================
-# FILTRO AUTOMÁTICOS
+# FILTROS PREVIOS
 # ============================================================
 
 def is_automatic_email(
@@ -332,15 +171,12 @@ def is_automatic_email(
 ):
 
     sender = (
-        sender
-        or ""
+        sender or ""
     ).lower()
 
     subject = (
-        subject
-        or ""
+        subject or ""
     ).lower()
-
 
     automatic_senders = [
         "no-reply",
@@ -350,7 +186,6 @@ def is_automatic_email(
         "donotreply",
         "do-not-reply",
     ]
-
 
     automatic_subjects = [
         "alerta de seguridad",
@@ -367,29 +202,20 @@ def is_automatic_email(
         "fuera de la oficina",
     ]
 
-
     if any(
-        item in sender
-        for item in automatic_senders
+        value in sender
+        for value in automatic_senders
     ):
-
         return True
 
-
     if any(
-        item in subject
-        for item in automatic_subjects
+        value in subject
+        for value in automatic_subjects
     ):
-
         return True
-
 
     return False
 
-
-# ============================================================
-# FILTRO PROMOCIONES
-# ============================================================
 
 def is_promotional_email(
     sender,
@@ -398,20 +224,12 @@ def is_promotional_email(
 ):
 
     sender = (
-        sender
-        or ""
+        sender or ""
     ).lower()
 
     subject = (
-        subject
-        or ""
+        subject or ""
     ).lower()
-
-    body = (
-        body
-        or ""
-    ).lower()
-
 
     promotional_senders = [
         "computrabajo",
@@ -421,10 +239,8 @@ def is_promotional_email(
         "marketing",
     ]
 
-
     promotional_subjects = [
         "postula ahora",
-        "¡postula ahora!",
         "ofertas de empleo",
         "oferta laboral",
         "vacantes",
@@ -434,31 +250,26 @@ def is_promotional_email(
         "descuento",
     ]
 
-
     if any(
         value in sender
         for value in promotional_senders
     ):
-
         return True
-
 
     if any(
         value in subject
         for value in promotional_subjects
     ):
-
         return True
-
 
     return False
 
 
 # ============================================================
-# JSON SCHEMA
+# SCHEMA DE UN ITEM
 # ============================================================
 
-JSON_SCHEMA = {
+ITEM_SCHEMA = {
 
     "type": "object",
 
@@ -470,7 +281,6 @@ JSON_SCHEMA = {
                 "OFFER",
                 "NEED",
                 "INQUIRY",
-                "OTHER",
             ],
         },
 
@@ -599,8 +409,31 @@ JSON_SCHEMA = {
         "urgencia",
     ],
 
-    "additionalProperties":
-        False,
+    "additionalProperties": False,
+}
+
+
+# ============================================================
+# SCHEMA PADRE
+# ============================================================
+
+JSON_SCHEMA = {
+
+    "type": "object",
+
+    "properties": {
+
+        "items": {
+            "type": "array",
+            "items": ITEM_SCHEMA,
+        },
+    },
+
+    "required": [
+        "items"
+    ],
+
+    "additionalProperties": False,
 }
 
 
@@ -609,73 +442,217 @@ JSON_SCHEMA = {
 # ============================================================
 
 SYSTEM_PROMPT = """
-Eres un sistema de clasificación y extracción
-de información para coordinación humanitaria.
+Eres un sistema de extracción de información para
+coordinación humanitaria.
 
-Clasifica el correo EXACTAMENTE como:
+IMPORTANTE:
 
+UN CORREO PUEDE CONTENER CERO, UNA O VARIAS
+NECESIDADES, OFERTAS Y CONSULTAS.
+
+NO clasifiques el correo completo como una sola cosa.
+
+Debes identificar cada elemento operativo independiente
+y devolverlo dentro de "items".
+
+
+============================================================
 OFFER
+============================================================
+
+Un recurso, bien, servicio o capacidad que alguien
+tiene disponible para ayudar.
+
+Ejemplos:
+
+"Tenemos 300 litros de agua disponibles."
+=> un OFFER de agua.
+
+"Podemos aportar 8 enfermeros."
+=> un OFFER de enfermeros.
+
+
+============================================================
 NEED
+============================================================
+
+Un recurso, bien, servicio o capacidad que alguien
+solicita o necesita.
+
+Ejemplos:
+
+"Necesitamos 40 mantas."
+=> un NEED de mantas.
+
+"Se requieren ingenieros estructurales."
+=> un NEED de ingenieros estructurales.
+
+
+============================================================
 INQUIRY
-OTHER
+============================================================
+
+Una consulta relacionada con la coordinación humanitaria
+que no constituye por sí misma una oferta o necesidad.
+
+Ejemplo:
+
+"¿Dónde podemos entregar las ayudas?"
+=> un INQUIRY.
 
 
-OFFER:
-alguien ofrece recursos, profesionales,
-personal, transporte, dinero, bienes o servicios.
+============================================================
+MÚLTIPLES ITEMS
+============================================================
+
+Correo:
+
+"Tenemos 300 litros de agua disponibles,
+pero necesitamos 40 mantas y 15 colchonetas."
+
+Debe generar TRES items:
+
+1. OFFER
+   recurso = agua
+   cantidad = 300
+   unidad = litros
+
+2. NEED
+   recurso = mantas
+   cantidad = 40
+   unidad = unidades
+
+3. NEED
+   recurso = colchonetas
+   cantidad = 15
+   unidad = unidades
+
+
+Correo:
+
+"Necesitamos 20 mantas en Quibdó y tenemos
+50 kits de aseo disponibles en Tadó."
+
+Debe generar:
 
 NEED:
-alguien solicita, requiere o necesita
-recursos, profesionales o asistencia.
+recurso = mantas
+cantidad = 20
+municipio = Quibdó
 
-INQUIRY:
-consulta relacionada con ayuda humanitaria,
-pero sin solicitud u oferta concreta.
-
-OTHER:
-correo no relacionado.
-
-
-Extrae:
-
-tipo
-descripcion
-recurso
-cantidad
-unidad
-ubicacion
-departamento
-municipio
-direccion
-organizacion
-contacto_nombre
-contacto_email
-contacto_telefono
-disponibilidad
-condiciones_entrega
-urgencia
+OFFER:
+recurso = kits de aseo
+cantidad = 50
+municipio = Tadó
 
 
-REGLAS:
+============================================================
+SEPARACIÓN DE RECURSOS
+============================================================
 
-NO inventes información.
+Si existen recursos diferentes, crea items diferentes.
 
-Si un dato no aparece:
+Ejemplo:
+
+"Necesitamos agua, mantas y alimentos."
+
+NO crees:
+
+recurso = "agua, mantas y alimentos"
+
+Crea tres NEED independientes:
+
+agua
+mantas
+alimentos
+
+
+Si el mismo recurso aparece como una sola solicitud
+con varias características, mantenlo como un solo item.
+
+
+============================================================
+CONTEXTO COMPARTIDO
+============================================================
+
+Puedes aplicar organización, contacto o ubicación a varios
+items únicamente cuando el texto deje claro que ese dato
+aplica a todos ellos.
+
+Si diferentes items tienen ubicaciones distintas,
+conserva la ubicación correspondiente en cada item.
+
+NO inventes contexto.
+
+
+============================================================
+CORREOS REENVIADOS
+============================================================
+
+Si el correo contiene un mensaje reenviado, analiza también
+el contenido del mensaje original.
+
+El contacto operativo puede ser el remitente original
+contenido en el correo reenviado.
+
+No asumas que la persona que reenvió el mensaje es
+necesariamente el contacto de la necesidad u oferta.
+
+
+============================================================
+CORREOS NO RELACIONADOS
+============================================================
+
+Si el correo no contiene:
+
+- oferta humanitaria
+- necesidad humanitaria
+- consulta humanitaria
+
+devuelve:
+
+{
+  "items": []
+}
+
+
+============================================================
+REGLAS DE EXTRACCIÓN
+============================================================
+
+Nunca inventes información.
+
+Si un dato no está explícitamente disponible:
 null
 
-No inventes cantidad.
+No conviertas plural en cantidad 1.
 
-No interpretes plural como cantidad 1.
+Ejemplo:
 
-No confundas institución con ubicación.
+"Tenemos enfermeros disponibles"
+
+cantidad = null
+
+
+No confundas una organización con una ubicación.
 
 No inventes disponibilidad.
 
-Disponibilidad sólo si hay una referencia
-temporal explícita.
+Disponibilidad sólo debe existir cuando haya una
+referencia temporal explícita relacionada con ese item.
+
+Ejemplos:
+
+"hoy"
+"desde mañana"
+"hasta el viernes"
+"durante tres días"
+
 
 urgencia debe ser null.
-Se calculará posteriormente mediante reglas.
+
+La urgencia se valida posteriormente mediante reglas
+determinísticas.
 
 Devuelve únicamente JSON válido.
 """
@@ -685,24 +662,29 @@ Devuelve únicamente JSON válido.
 # OLLAMA
 # ============================================================
 
-def classify_message(
-    message,
-):
+def classify_message(message):
 
     prompt = f"""
 {SYSTEM_PROMPT}
 
-REMITENTE:
+
+============================================================
+REMITENTE DEL CORREO RECIBIDO
+============================================================
 
 {message.get("remitente", "")}
 
 
-ASUNTO:
+============================================================
+ASUNTO
+============================================================
 
 {message.get("asunto", "")}
 
 
-CUERPO:
+============================================================
+CUERPO
+============================================================
 
 {(message.get("cuerpo") or "")[:15000]}
 
@@ -710,70 +692,72 @@ CUERPO:
 Devuelve únicamente JSON.
 """
 
-
     response = requests.post(
-
         OLLAMA_URL,
-
         json={
-            "model":
-                OLLAMA_MODEL,
-
-            "prompt":
-                prompt,
-
-            "stream":
-                False,
-
-            "think":
-                False,
-
-            "keep_alive":
-                "30m",
-
-            "format":
-                JSON_SCHEMA,
-
+            "model": OLLAMA_MODEL,
+            "prompt": prompt,
+            "stream": False,
+            "think": False,
+            "keep_alive": "30m",
+            "format": JSON_SCHEMA,
             "options": {
-                "temperature":
-                    0,
-
-                "num_predict":
-                    240,
-
-                "num_ctx":
-                    4096,
+                "temperature": 0,
+                "num_predict": 900,
+                "num_ctx": 8192,
             },
         },
-
         timeout=300,
     )
 
-
     response.raise_for_status()
-
 
     data = response.json()
 
-
-    return json.loads(
+    parsed = json.loads(
         data["response"]
     )
 
+    items = parsed.get(
+        "items",
+        [],
+    )
+
+    if not isinstance(
+        items,
+        list,
+    ):
+        raise RuntimeError(
+            "Ollama devolvió 'items' con formato inválido."
+        )
+
+    return items
+
 
 # ============================================================
-# CORRECCIÓN CANTIDAD
+# TEXTO ORIGINAL
+# ============================================================
+
+def get_original_text(message):
+
+    return (
+        f"{message.get('asunto') or ''}\n"
+        f"{message.get('cuerpo') or ''}"
+    )
+
+
+# ============================================================
+# CORRECCIONES
 # ============================================================
 
 def correct_quantity(
-    result,
+    item,
     original_text,
 ):
 
-    quantity = result.get(
+    quantity = item.get(
         "cantidad"
     )
-
 
     if quantity == 1:
 
@@ -783,40 +767,28 @@ def correct_quantity(
         )
 
         if not numbers:
+            item["cantidad"] = None
 
-            result[
-                "cantidad"
-            ] = None
-
-
-    return result
+    return item
 
 
-# ============================================================
-# CORRECCIÓN UBICACIÓN
-# ============================================================
-
-def correct_location(
-    result,
-):
+def correct_location(item):
 
     location = (
-        result.get(
+        item.get(
             "ubicacion"
         )
         or ""
     ).strip()
 
-
     organization = (
-        result.get(
+        item.get(
             "organizacion"
         )
         or ""
     ).strip()
 
-
-    markers = [
+    organization_markers = [
         "universidad",
         "facultad",
         "sepro",
@@ -828,122 +800,34 @@ def correct_location(
         "instituto",
     ]
 
-
     if any(
         marker in location.lower()
-        for marker in markers
+        for marker in organization_markers
     ):
 
         if not organization:
-
-            result[
+            item[
                 "organizacion"
             ] = location
 
-
-        result[
+        item[
             "ubicacion"
         ] = None
 
+    return item
 
-    return result
-
-
-# ============================================================
-# NEED
-# ============================================================
-
-def correct_need(
-    result,
-    text,
-):
-
-    text = text.lower()
-
-
-    patterns = [
-        "solicitud de apoyo",
-        "solicitud apoyo",
-        "solicitud de apoyo técnico",
-        "solicitud de apoyo tecnico",
-        "solicitud de profesionales",
-        "solicitud de personal",
-        "se solicita apoyo",
-        "solicitamos apoyo",
-        "requerimos apoyo",
-        "se requiere apoyo",
-        "necesitamos apoyo",
-        "se necesitan",
-        "se requiere",
-        "se requieren",
-    ]
-
-
-    if any(
-        value in text
-        for value in patterns
-    ):
-
-        result[
-            "tipo"
-        ] = "NEED"
-
-
-    return result
-
-
-# ============================================================
-# OFFER
-# ============================================================
-
-def correct_offer(
-    result,
-    text,
-):
-
-    text = text.lower()
-
-
-    patterns = [
-        "tenemos disponible",
-        "tenemos disponibles",
-        "disponemos de",
-        "podemos aportar",
-        "podemos apoyar con",
-        "podemos enviar",
-        "contamos con",
-        "ofrecemos",
-        "ponemos a disposición",
-        "ponemos a disposicion",
-    ]
-
-
-    if any(
-        value in text
-        for value in patterns
-    ):
-
-        result[
-            "tipo"
-        ] = "OFFER"
-
-
-    return result
-
-
-# ============================================================
-# URGENCIA
-# ============================================================
 
 def correct_urgency(
-    result,
-    text,
+    item,
+    original_text,
 ):
 
-    text = text.lower()
+    text = (
+        original_text
+        .lower()
+    )
 
-
-    critical = [
+    critical_patterns = [
         "situación crítica",
         "situacion critica",
         "estado crítico",
@@ -954,56 +838,64 @@ def correct_urgency(
         "prioridad critica",
     ]
 
-
-    high = [
+    high_patterns = [
         "urgente",
         "urgentemente",
         "alta prioridad",
         "prioridad alta",
     ]
 
+    medium_patterns = [
+        "prioridad media",
+        "urgencia media",
+    ]
+
+    low_patterns = [
+        "prioridad baja",
+        "urgencia baja",
+        "puede esperar",
+        "no es urgente",
+    ]
 
     if any(
         value in text
-        for value in critical
+        for value in critical_patterns
     ):
-
-        result[
-            "urgencia"
-        ] = "CRITICA"
-
+        item["urgencia"] = "CRITICA"
 
     elif any(
         value in text
-        for value in high
+        for value in high_patterns
     ):
+        item["urgencia"] = "ALTA"
 
-        result[
-            "urgencia"
-        ] = "ALTA"
+    elif any(
+        value in text
+        for value in medium_patterns
+    ):
+        item["urgencia"] = "MEDIA"
 
+    elif any(
+        value in text
+        for value in low_patterns
+    ):
+        item["urgencia"] = "BAJA"
 
     else:
+        item["urgencia"] = None
 
-        result[
-            "urgencia"
-        ] = None
+    return item
 
-
-    return result
-
-
-# ============================================================
-# DISPONIBILIDAD
-# ============================================================
 
 def correct_availability(
-    result,
-    text,
+    item,
+    original_text,
 ):
 
-    text = text.lower()
-
+    text = (
+        original_text
+        .lower()
+    )
 
     patterns = [
         "hoy",
@@ -1014,93 +906,318 @@ def correct_availability(
         "desde hoy",
         "esta tarde",
         "esta noche",
+        "este fin de semana",
         "durante ",
         "a partir de ",
         "hasta el ",
+        "hasta mañana",
+        "hasta manana",
+        "disponible hoy",
+        "disponibles hoy",
+        "disponible mañana",
+        "disponibles mañana",
+        "disponible manana",
+        "disponibles manana",
         "disponible desde",
         "disponibles desde",
         "disponible hasta",
         "disponibles hasta",
     ]
 
-
     if not any(
-        value in text
-        for value in patterns
+        pattern in text
+        for pattern in patterns
     ):
-
-        result[
+        item[
             "disponibilidad"
         ] = None
 
+    return item
 
-    return result
 
-
-# ============================================================
-# POSTPROCESS
-# ============================================================
-
-def postprocess_result(
-    result,
+def postprocess_item(
+    item,
     message,
 ):
 
-    subject = (
-        message.get(
-            "asunto"
+    original_text = (
+        get_original_text(
+            message
         )
-        or ""
     )
 
-    body = (
-        message.get(
-            "cuerpo"
+    item = correct_quantity(
+        item,
+        original_text,
+    )
+
+    item = correct_location(
+        item
+    )
+
+    item = correct_urgency(
+        item,
+        original_text,
+    )
+
+    item = correct_availability(
+        item,
+        original_text,
+    )
+
+    return item
+
+
+# ============================================================
+# ID ESTABLE DEL ITEM
+# ============================================================
+
+def normalize_id_value(value):
+
+    if value is None:
+        return ""
+
+    return (
+        str(value)
+        .strip()
+        .lower()
+    )
+
+
+def build_item_source_id(
+    message_id,
+    item,
+):
+
+    """
+    No usamos únicamente #1, #2...
+
+    Generamos un hash con el contenido operativo para que
+    el identificador sea más estable si el modelo cambia
+    el orden de los items en otra ejecución.
+    """
+
+    identity = "|".join([
+        normalize_id_value(
+            item.get("tipo")
+        ),
+        normalize_id_value(
+            item.get("recurso")
+        ),
+        normalize_id_value(
+            item.get("cantidad")
+        ),
+        normalize_id_value(
+            item.get("unidad")
+        ),
+        normalize_id_value(
+            item.get("municipio")
+        ),
+        normalize_id_value(
+            item.get("ubicacion")
+        ),
+    ])
+
+    digest = hashlib.sha256(
+        identity.encode(
+            "utf-8"
         )
-        or ""
-    )
+    ).hexdigest()[:12]
 
-    text = (
-        f"{subject}\n{body}"
-    )
-
-
-    result = correct_quantity(
-        result,
-        text,
+    return (
+        f"{message_id}#{digest}"
     )
 
 
-    result = correct_location(
-        result
+# ============================================================
+# PUBLICAR ITEM
+# ============================================================
+
+def publish_item(
+    message,
+    item,
+):
+
+    source_item_id = (
+        build_item_source_id(
+            message.get(
+                "message_id"
+            ),
+            item,
+        )
+    )
+
+    payload = {
+
+        "tipo":
+            item.get(
+                "tipo"
+            ),
+
+        # ID único del registro operativo.
+        "message_id":
+            source_item_id,
+
+        # Conservamos también el padre.
+        "parent_message_id":
+            message.get(
+                "message_id"
+            ),
+
+        "fecha_recepcion":
+            message.get(
+                "fecha"
+            ),
+
+        "quien_registra":
+            item.get(
+                "contacto_nombre"
+            )
+            or message.get(
+                "remitente"
+            )
+            or "",
+
+        "departamento":
+            item.get(
+                "departamento"
+            ),
+
+        "municipio":
+            item.get(
+                "municipio"
+            ),
+
+        "direccion":
+            item.get(
+                "direccion"
+            ),
+
+        "organizacion":
+            item.get(
+                "organizacion"
+            ),
+
+        "contacto_nombre":
+            item.get(
+                "contacto_nombre"
+            ),
+
+        "contacto_email":
+            item.get(
+                "contacto_email"
+            ),
+
+        "contacto_telefono":
+            item.get(
+                "contacto_telefono"
+            ),
+
+        "recurso":
+            item.get(
+                "recurso"
+            ),
+
+        "cantidad":
+            item.get(
+                "cantidad"
+            ),
+
+        "unidad":
+            item.get(
+                "unidad"
+            ),
+
+        "descripcion":
+            item.get(
+                "descripcion"
+            ),
+
+        "urgencia":
+            item.get(
+                "urgencia"
+            ),
+
+        "disponibilidad":
+            item.get(
+                "disponibilidad"
+            ),
+
+        "disponibilidad_geografica":
+            item.get(
+                "ubicacion"
+            ),
+
+        "condiciones_entrega":
+            item.get(
+                "condiciones_entrega"
+            ),
+
+        "observaciones":
+            (
+                "Registro generado automáticamente "
+                "por Open Relief a partir de correo."
+            ),
+    }
+
+    response = requests.post(
+        SHEET_API_URL,
+        params={
+            "token": API_TOKEN
+        },
+        json=payload,
+        timeout=30,
+    )
+
+    response.raise_for_status()
+
+    data = response.json()
+
+    if data.get(
+        "ok"
+    ) is not True:
+
+        raise RuntimeError(
+            f"Error publicando item: {data}"
+        )
+
+    return (
+        data,
+        source_item_id,
     )
 
 
-    result = correct_need(
-        result,
-        text,
-    )
+# ============================================================
+# RESUMEN DE CLASIFICACIÓN DEL PADRE
+# ============================================================
 
+def parent_classification(items):
 
-    result = correct_offer(
-        result,
-        text,
-    )
+    types = {
+        item.get("tipo")
+        for item in items
+    }
 
+    if not items:
+        return "OTHER"
 
-    result = correct_urgency(
-        result,
-        text,
-    )
+    if (
+        "OFFER" in types
+        and
+        "NEED" in types
+    ):
+        return "MIXED"
 
+    if "NEED" in types:
+        return "NEED"
 
-    result = correct_availability(
-        result,
-        text,
-    )
+    if "OFFER" in types:
+        return "OFFER"
 
+    if "INQUIRY" in types:
+        return "INQUIRY"
 
-    return result
+    return "OTHER"
 
 
 # ============================================================
@@ -1111,37 +1228,28 @@ def main():
 
     init_db()
 
-
     print()
     print(
         "================================"
     )
-
     print(
         "OPEN RELIEF"
     )
-
     print(
         "================================"
     )
 
-
     messages = get_messages()
 
-
     messages = sorted(
-
         messages,
-
         key=lambda item:
             item.get(
                 "fecha"
             )
             or "",
-
         reverse=True,
     )
-
 
     print()
     print(
@@ -1149,13 +1257,9 @@ def main():
         f"{len(messages)}"
     )
 
-
     new_messages = [
-
         message
-
         for message in messages
-
         if not already_processed(
             message[
                 "message_id"
@@ -1163,47 +1267,49 @@ def main():
         )
     ]
 
-
     print(
         f"Mensajes nuevos: "
         f"{len(new_messages)}"
     )
 
-
     if MAX_TEST_MESSAGES > 0:
-
         new_messages = (
             new_messages[
                 :MAX_TEST_MESSAGES
             ]
         )
 
-
     print(
         f"Mensajes seleccionados: "
         f"{len(new_messages)}"
     )
 
+    parent_messages = 0
+    mixed_messages = 0
 
     offers = 0
     needs = 0
     inquiries = 0
     others = 0
+
     automatic = 0
     promotional = 0
+
     published = 0
     duplicates = 0
     errors = 0
 
 
-    for message in new_messages:
+    # ========================================================
+    # MENSAJES PADRE
+    # ========================================================
 
+    for message in new_messages:
 
         print()
         print(
             "--------------------------------"
         )
-
 
         print(
             "De:",
@@ -1211,7 +1317,6 @@ def main():
                 "remitente"
             )
         )
-
 
         print(
             "Asunto:",
@@ -1222,7 +1327,7 @@ def main():
 
 
         # ====================================================
-        # AUTOMÁTICO
+        # AUTOMÁTICOS
         # ====================================================
 
         if is_automatic_email(
@@ -1240,26 +1345,22 @@ def main():
                 ],
                 "AUTO_IGNORED",
                 {
-                    "tipo":
-                        "AUTO_IGNORED"
+                    "items": []
                 },
                 "NOT_REQUIRED",
             )
 
-
             automatic += 1
 
-
             print(
-                "Resultado: AUTO_IGNORED"
+                "Resultado padre: AUTO_IGNORED"
             )
-
 
             continue
 
 
         # ====================================================
-        # PROMOCIÓN
+        # PROMOCIONES
         # ====================================================
 
         if is_promotional_email(
@@ -1280,43 +1381,46 @@ def main():
                 ],
                 "PROMO_IGNORED",
                 {
-                    "tipo":
-                        "PROMO_IGNORED"
+                    "items": []
                 },
                 "NOT_REQUIRED",
             )
 
-
             promotional += 1
 
-
             print(
-                "Resultado: PROMO_IGNORED"
+                "Resultado padre: PROMO_IGNORED"
             )
-
 
             continue
 
 
         # ====================================================
-        # OLLAMA
+        # LLM
         # ====================================================
 
         try:
 
             start = time.time()
 
-
-            result = classify_message(
+            items = classify_message(
                 message
             )
 
+            processed_items = []
 
-            result = postprocess_result(
-                result,
-                message,
-            )
+            for item in items:
 
+                item = postprocess_item(
+                    item,
+                    message,
+                )
+
+                processed_items.append(
+                    item
+                )
+
+            items = processed_items
 
             duration = (
                 time.time()
@@ -1324,51 +1428,23 @@ def main():
                 start
             )
 
-
             classification = (
-                result[
-                    "tipo"
-                ]
+                parent_classification(
+                    items
+                )
             )
 
+            parent_messages += 1
 
             print(
-                "Resultado:",
+                "Resultado padre:",
                 classification
             )
 
-
             print(
-                "Recurso:",
-                result.get(
-                    "recurso"
-                )
+                "Items encontrados:",
+                len(items)
             )
-
-
-            print(
-                "Cantidad:",
-                result.get(
-                    "cantidad"
-                )
-            )
-
-
-            print(
-                "Municipio:",
-                result.get(
-                    "municipio"
-                )
-            )
-
-
-            print(
-                "Organización:",
-                result.get(
-                    "organizacion"
-                )
-            )
-
 
             print(
                 f"Tiempo LLM: "
@@ -1377,116 +1453,185 @@ def main():
 
 
             # =================================================
-            # PUBLICAR OPERATIVOS
+            # SIN ITEMS
             # =================================================
 
-            if classification in (
-                "OFFER",
-                "NEED",
-            ):
-
-                publish_result = (
-                    publish_to_consolidated(
-                        message,
-                        result,
-                    )
-                )
-
-
-                if publish_result.get(
-                    "duplicate"
-                ):
-
-                    duplicates += 1
-
-
-                    print(
-                        "Consolidado: "
-                        "YA EXISTÍA"
-                    )
-
-
-                else:
-
-                    published += 1
-
-
-                    print(
-                        "Consolidado: "
-                        "PUBLICADO ✅"
-                    )
-
-
-                # Sólo marcamos localmente después
-                # de publicar correctamente.
-
-                save_result(
-                    message[
-                        "message_id"
-                    ],
-                    classification,
-                    result,
-                    "PUBLISHED",
-                )
-
-
-                if classification == "OFFER":
-
-                    offers += 1
-
-
-                else:
-
-                    needs += 1
-
-
-            # =================================================
-            # NO OPERATIVOS
-            # =================================================
-
-            elif classification == "INQUIRY":
-
-                inquiries += 1
-
-
-                save_result(
-                    message[
-                        "message_id"
-                    ],
-                    classification,
-                    result,
-                    "NOT_REQUIRED",
-                )
-
-
-            else:
+            if not items:
 
                 others += 1
 
-
                 save_result(
                     message[
                         "message_id"
                     ],
-                    classification,
-                    result,
+                    "OTHER",
+                    {
+                        "items": []
+                    },
                     "NOT_REQUIRED",
                 )
+
+                continue
+
+
+            # =================================================
+            # MOSTRAR ITEMS
+            # =================================================
+
+            for index, item in enumerate(
+                items,
+                start=1,
+            ):
+
+                print()
+                print(
+                    f"  Item {index}:"
+                )
+
+                print(
+                    "  Tipo:",
+                    item.get(
+                        "tipo"
+                    )
+                )
+
+                print(
+                    "  Recurso:",
+                    item.get(
+                        "recurso"
+                    )
+                )
+
+                print(
+                    "  Cantidad:",
+                    item.get(
+                        "cantidad"
+                    )
+                )
+
+                print(
+                    "  Unidad:",
+                    item.get(
+                        "unidad"
+                    )
+                )
+
+                print(
+                    "  Municipio:",
+                    item.get(
+                        "municipio"
+                    )
+                )
+
+                print(
+                    "  Organización:",
+                    item.get(
+                        "organizacion"
+                    )
+                )
+
+
+                # =============================================
+                # OFFER / NEED → CONSOLIDADO
+                # =============================================
+
+                if item.get(
+                    "tipo"
+                ) in (
+                    "OFFER",
+                    "NEED",
+                ):
+
+                    publish_result, source_id = (
+                        publish_item(
+                            message,
+                            item,
+                        )
+                    )
+
+                    if publish_result.get(
+                        "duplicate"
+                    ):
+
+                        duplicates += 1
+
+                        print(
+                            "  Consolidado: "
+                            "YA EXISTÍA"
+                        )
+
+                    else:
+
+                        published += 1
+
+                        print(
+                            "  Consolidado: "
+                            "PUBLICADO ✅"
+                        )
+
+                    print(
+                        "  ID Fuente:",
+                        source_id
+                    )
+
+                    if item.get(
+                        "tipo"
+                    ) == "OFFER":
+
+                        offers += 1
+
+                    else:
+
+                        needs += 1
+
+
+                # =============================================
+                # INQUIRY
+                # =============================================
+
+                elif item.get(
+                    "tipo"
+                ) == "INQUIRY":
+
+                    inquiries += 1
+
+                    print(
+                        "  Consolidado: "
+                        "NO REQUIERE PUBLICACIÓN"
+                    )
+
+
+            # =================================================
+            # GUARDAR PADRE
+            # =================================================
+
+            if classification == "MIXED":
+                mixed_messages += 1
+
+            save_result(
+                message[
+                    "message_id"
+                ],
+                classification,
+                {
+                    "items":
+                        items
+                },
+                "PUBLISHED",
+            )
 
 
         except Exception as error:
 
             errors += 1
 
-
             print(
                 "ERROR:",
                 error
             )
 
-
             print(
-                "Este correo queda pendiente "
+                "El mensaje padre queda pendiente "
                 "para la siguiente ejecución."
             )
 
@@ -1499,52 +1644,56 @@ def main():
     print(
         "================================"
     )
-
     print(
         "RESUMEN"
     )
-
     print(
         "================================"
     )
 
-
     print(
-        f"Ofertas:              {offers}"
+        f"Mensajes procesados:   {parent_messages}"
     )
 
     print(
-        f"Necesidades:          {needs}"
+        f"Mensajes mixtos:       {mixed_messages}"
     )
 
     print(
-        f"Consultas:            {inquiries}"
+        f"Items OFFER:           {offers}"
     )
 
     print(
-        f"Otros:                {others}"
+        f"Items NEED:            {needs}"
     )
 
     print(
-        f"Automáticos:          {automatic}"
+        f"Items INQUIRY:         {inquiries}"
     )
 
     print(
-        f"Promociones:          {promotional}"
+        f"Mensajes sin items:    {others}"
     )
 
     print(
-        f"Publicados:           {published}"
+        f"Automáticos:           {automatic}"
     )
 
     print(
-        f"Duplicados destino:   {duplicates}"
+        f"Promociones:           {promotional}"
     )
 
     print(
-        f"Errores:              {errors}"
+        f"Publicados:            {published}"
     )
 
+    print(
+        f"Duplicados destino:    {duplicates}"
+    )
+
+    print(
+        f"Errores:               {errors}"
+    )
 
     print(
         "================================"
