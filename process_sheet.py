@@ -42,6 +42,102 @@ MAX_TEST_MESSAGES = int(
 
 
 # ============================================================
+# HTTP RETRIES
+# ============================================================
+
+HTTP_MAX_ATTEMPTS = int(
+    os.getenv(
+        "HTTP_MAX_ATTEMPTS",
+        "5",
+    )
+)
+
+HTTP_RETRY_DELAYS = [
+    2,
+    5,
+    10,
+    20,
+]
+
+
+def request_with_retry(
+    method,
+    url,
+    *,
+    timeout=30,
+    **kwargs,
+):
+    """
+    Ejecuta una petición HTTP con reintentos para fallas transitorias
+    de red/DNS, timeouts y respuestas 429/5xx.
+
+    Esto es especialmente útil cuando Open Relief se ejecuta mediante
+    el Programador de tareas y Windows presenta una falla DNS temporal.
+    """
+
+    last_error = None
+
+    for attempt in range(
+        1,
+        HTTP_MAX_ATTEMPTS + 1,
+    ):
+
+        try:
+
+            response = requests.request(
+                method=method,
+                url=url,
+                timeout=timeout,
+                **kwargs,
+            )
+
+            # Reintentar errores temporales del servidor o rate limiting.
+            if (
+                response.status_code == 429
+                or
+                500 <= response.status_code <= 599
+            ):
+
+                response.raise_for_status()
+
+            return response
+
+        except requests.RequestException as error:
+
+            last_error = error
+
+            if attempt >= HTTP_MAX_ATTEMPTS:
+                break
+
+            delay_index = min(
+                attempt - 1,
+                len(HTTP_RETRY_DELAYS) - 1,
+            )
+
+            delay = HTTP_RETRY_DELAYS[
+                delay_index
+            ]
+
+            print(
+                f"HTTP temporalmente no disponible "
+                f"(intento {attempt}/{HTTP_MAX_ATTEMPTS}): "
+                f"{error}"
+            )
+
+            print(
+                f"Reintentando en {delay}s..."
+            )
+
+            time.sleep(delay)
+
+    raise RuntimeError(
+        "No fue posible completar la petición HTTP "
+        f"después de {HTTP_MAX_ATTEMPTS} intentos. "
+        f"Último error: {last_error}"
+    ) from last_error
+
+
+# ============================================================
 # DATABASE
 # ============================================================
 
@@ -134,7 +230,8 @@ def get_messages():
             "Falta OPEN_RELIEF_API_TOKEN en .env"
         )
 
-    response = requests.get(
+    response = request_with_retry(
+        "GET",
         SHEET_API_URL,
         params={
             "token": API_TOKEN
@@ -1160,7 +1257,8 @@ def publish_item(
             ),
     }
 
-    response = requests.post(
+    response = request_with_retry(
+        "POST",
         SHEET_API_URL,
         params={
             "token": API_TOKEN
